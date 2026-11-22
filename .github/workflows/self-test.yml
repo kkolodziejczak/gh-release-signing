@@ -1,6 +1,6 @@
 name: Self-test signing
 
-# Signs a tiny throwaway executable through sign.yml exactly as a release would.
+# Signs a tiny throwaway executable and NuGet package through sign.yml exactly as a release would.
 # Run it after changing the scripts or renewing the certificate:
 #   gh workflow run self-test.yml; gh release-signing approve -Workflow self-test.yml
 on:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Build a test executable
+    name: Build a test executable and package
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -21,11 +21,18 @@ jobs:
           New-Item -ItemType Directory -Path unsigned | Out-Null
           Add-Type -TypeDefinition 'public static class Hello { public static void Main() { System.Console.WriteLine("signed"); } }' -OutputAssembly unsigned\hello.exe -OutputType ConsoleApplication
 
-      - name: Keep the unsigned executable
+      - name: Pack SelfTest.nupkg
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet new classlib --name SelfTest --output selftest-lib
+          dotnet pack selftest-lib --configuration Release --output unsigned -p:Version=1.0.0
+
+      - name: Keep the unsigned files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-self-test
-          path: unsigned/hello.exe
+          path: unsigned/
           if-no-files-found: error
           retention-days: 1
 
@@ -39,11 +46,13 @@ jobs:
       id-token: write
     with:
       artifact: unsigned-self-test
+      files: hello.exe;SelfTest.dll
+      packages: "*.nupkg"
       signed-artifact: signed-self-test
       retention-days: 1
 
   check:
-    name: Run the signed executable
+    name: Check the signed files
     needs: sign
     runs-on: windows-latest
     timeout-minutes: 10
@@ -66,3 +75,18 @@ jobs:
           Write-Host "Signed by $($signature.SignerCertificate.Subject), valid until $($signature.SignerCertificate.NotAfter.ToString('u'))."
           $output = & .\signed\hello.exe
           if ($output -ne 'signed') { throw "hello.exe printed '$output'." }
+
+      - name: Check the package and the DLL inside it
+        shell: pwsh
+        env:
+          THUMBPRINT: ${{ needs.sign.outputs.thumbprint }}
+        run: |
+          $package = 'signed\SelfTest.1.0.0.nupkg'
+          # Expand-Archive accepts only the .zip extension.
+          [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $package).Path, "$PWD\unpacked")
+          $signature = Get-AuthenticodeSignature -FilePath (Get-ChildItem unpacked\lib\*\SelfTest.dll).FullName
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:THUMBPRINT -or $null -eq $signature.TimeStamperCertificate) {
+            throw "SelfTest.dll signature is '$($signature.Status)' from '$($signature.SignerCertificate.Subject)'."
+          }
+          dotnet nuget verify $package --all
+          if ($LASTEXITCODE -ne 0) { throw "dotnet nuget verify failed with exit code $LASTEXITCODE." }

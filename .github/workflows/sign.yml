@@ -13,10 +13,15 @@ on:
         required: true
         type: string
       files:
-        description: File name pattern to sign inside the artifact, searched in every folder.
+        description: File name patterns to sign, separated by ';' or new lines, searched in every folder of the artifact and inside the packages named by packages. Each must match a file.
         required: false
         type: string
         default: "*.exe"
+      packages:
+        description: NuGet package name patterns (for example "*.nupkg"), separated by ';' or new lines. Files inside them that match files are signed, then each package gets a NuGet author signature. Empty signs no packages.
+        required: false
+        type: string
+        default: ""
       signed-artifact:
         description: Artifact to upload every file of the input artifact to, with the matching files signed.
         required: false
@@ -106,29 +111,9 @@ jobs:
         shell: pwsh
         env:
           FILES: ${{ inputs.files }}
+          PACKAGES: ${{ inputs.packages }}
         run: |
-          $files = @(Get-ChildItem -LiteralPath $env:RELEASE_FILES -Recurse -File -Filter $env:FILES | ForEach-Object FullName)
-          if ($files.Count -eq 0) { throw "No file in the artifact matches '$env:FILES'." }
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
-            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1 -ExpandProperty FullName
-          # Retry while the SimplySign session is still open: the timestamp server occasionally fails a request.
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            & $signtool sign /sha1 $env:SIGNING_CERT_THUMBPRINT /fd sha256 /tr http://time.certum.pl /td sha256 $files
-            if ($LASTEXITCODE -eq 0) { break }
-            if ($attempt -eq 3) { throw "signtool sign failed three times; last exit code $LASTEXITCODE." }
-            Start-Sleep -Seconds (10 * $attempt)
-          }
-          & $signtool verify /pa $files
-          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE." }
-          foreach ($file in $files) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $file
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:SIGNING_CERT_THUMBPRINT) {
-              throw "'$file' signature is '$($signature.Status)' from '$($signature.SignerCertificate.Subject)'; expected certificate $env:SIGNING_CERT_THUMBPRINT."
-            }
-            # Without a timestamp the signature would stop validating when the certificate expires.
-            if ($null -eq $signature.TimeStamperCertificate) { throw "'$file' signature has no timestamp." }
-          }
-          Write-Host "Signed and verified $($files.Count) file(s)."
+          .\.release-signing\scripts\Sign-ReleaseFiles.ps1 -Root $env:RELEASE_FILES -Files $env:FILES -Packages $env:PACKAGES -Thumbprint $env:SIGNING_CERT_THUMBPRINT
           "thumbprint=$env:SIGNING_CERT_THUMBPRINT" | Add-Content -Path $env:GITHUB_OUTPUT
 
       - name: Keep the signed files

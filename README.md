@@ -4,7 +4,7 @@ Signs Windows release files on a GitHub-hosted runner with a Certum SimplySign c
 It has three parts:
 
 - a reusable workflow, `.github/workflows/sign.yml`, that a repository's release workflow calls;
-- the runner script `scripts/SimplySign-Ci.ps1`;
+- the runner scripts: `scripts/SimplySign-Ci.ps1` logs in, `scripts/Sign-ReleaseFiles.ps1` signs;
 - a GitHub CLI extension, `gh release-signing approve`, that the owner runs locally to approve
   the signing job and type the phone code.
 
@@ -19,7 +19,8 @@ Repositories keep no copy of any of it.
    attempt, `SIMPLYSIGN_CODE_<run id>_<attempt>`: the "mailbox".
 4. `gh release-signing approve` asks for the approval and the code, and puts the code in the
    mailbox. The job masks the code and deletes the mailbox as soon as it reads it. Then it logs
-   in, signs every matching file with an RFC 3161 Certum timestamp, checks each signature against
+   in, signs every matching file with an RFC 3161 Certum timestamp (also the ones inside the NuGet
+   packages it was given, which then get a NuGet author signature), checks each signature against
    the certificate thumbprint, and uploads the signed files as a new artifact.
 5. At the end the job removes any leftover mailboxes and stops SimplySign.
 
@@ -45,7 +46,8 @@ jobs:
       id-token: write   # lets sign.yml find its own commit and check out its scripts
     with:
       artifact: unsigned-release
-      files: "*.exe"            # default; searched in every folder of the artifact
+      files: "*.exe"            # default; ';'-separated patterns, searched in every folder of the artifact
+      packages: ""              # default; for example "*.nupkg" to sign them and their matching files
       signed-artifact: signed-release
       retention-days: 7
 
@@ -55,6 +57,24 @@ jobs:
 ```
 
 Sign executables before packing them into a zip or installer, and compute hashes after signing.
+Every pattern must match at least one file, so a typo fails the job instead of shipping unsigned.
+
+To sign a library both as a DLL and as a package, pack it unsigned and pass the package:
+`files: "MyApp.exe;MyLibrary.dll"` with `packages: "*.nupkg"` signs `MyApp.exe` wherever it is,
+`MyLibrary.dll` inside each package, and then each package, all in one approval. A package that is
+already signed is refused, because rewriting its files would break that signature.
+
+#### Try the signing script locally
+
+`scripts/Sign-ReleaseFiles.ps1` runs on any Windows computer with the Windows SDK and the .NET SDK.
+With a throwaway certificate it runs every step and then stops at the final check, because the
+certificate is not trusted:
+
+```powershell
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=signing test' -CertStoreLocation Cert:\CurrentUser\My
+.\scripts\Sign-ReleaseFiles.ps1 -Root .\some-folder -Files 'app.exe;Library.dll' -Packages '*.nupkg' -Thumbprint $cert.Thumbprint
+Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+```
 
 ### One-time setup per repository
 
@@ -103,8 +123,8 @@ you to approve on the run page and still asks for the code.
 - **Expired mailbox token:** replace the `MAILBOX_TOKEN` secret in each repository.
 - **Self-test:** `gh workflow run self-test.yml -R kkolodziejczak/gh-release-signing`, then
   `gh release-signing approve -Workflow self-test.yml` in this repository's folder. It signs and
-  runs a throwaway executable through `sign.yml`. This repository needs its own `code-signing`
-  environment for it.
+  runs a throwaway executable, and signs and verifies a throwaway NuGet package, through
+  `sign.yml`. This repository needs its own `code-signing` environment for it.
 - Signing jobs in one repository run one at a time. A run waiting for approval holds that queue,
   so reject runs you will not sign. Approve signing, or rerun failed jobs, before the calling
   workflow's artifacts expire.
