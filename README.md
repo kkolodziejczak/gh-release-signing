@@ -66,7 +66,8 @@ already signed is refused, because rewriting its files would break that signatur
 
 #### Try the signing script locally
 
-`scripts/Sign-ReleaseFiles.ps1` runs on any Windows computer with the Windows SDK and the .NET SDK.
+`scripts/Sign-ReleaseFiles.ps1` runs on any Windows computer with the Windows SDK and the .NET 9 SDK
+or later (earlier SDKs cannot sign packages with a SHA-256 certificate fingerprint).
 With a throwaway certificate it runs every step and then stops at the final check, because the
 certificate is not trusted:
 
