@@ -117,6 +117,30 @@ With a fine-grained `gh` token, the extension needs Actions read, Contents read,
 and write, and Environments read and write on the repository. Without Deployments write it tells
 you to approve on the run page and still asks for the code.
 
+### Instructions for agents
+
+Every repository that signs through this workflow carries this section in its `AGENTS.md`, so a
+coding agent starts the approval script for the owner instead of asking them to:
+
+````markdown
+### Starting the approval for the owner
+
+When a run waits for signing, start the approval script for the owner instead of asking them to
+run it. Open it in its own window, from this repository's folder, so the owner can answer it:
+
+```powershell
+Start-Process powershell.exe -WorkingDirectory (Get-Location) -ArgumentList '-NoExit', '-Command', 'gh release-signing approve -Tag vX.Y.Z'
+```
+
+- Pass `-RunId <id>` after a rerun, and `-Workflow <file>` when the calling workflow is not
+  `release.yml`.
+- If `gh extension list` does not show `release-signing`, run `Approve-ReleaseSigning.ps1` from a
+  local clone of gh-release-signing instead (`-NoExit -ExecutionPolicy Bypass -File <path> …`),
+  still with this repository's folder as the working directory.
+- Never answer its prompts or type the code yourself. Tell the owner the window is open, then wait
+  for the run to finish in the background and report its result.
+````
+
 ## Maintenance
 
 - **Yearly certificate renewal:** update `SIGNING_CERT_THUMBPRINT` in `sign.yml`, then run the
