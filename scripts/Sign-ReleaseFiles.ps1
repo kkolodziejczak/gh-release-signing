@@ -25,15 +25,7 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 # (Windows PowerShell 5.1) inside System.Security.
 try { Add-Type -AssemblyName System.Security.Cryptography.Pkcs } catch { Add-Type -AssemblyName System.Security }
 
-# '[' and ']' are literal: -like would otherwise treat them as a character class.
-function Split-Patterns([string]$Text) {
-    @($Text -split '[;,\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { $_ -replace '([\[\]])', '`$1' })
-}
-
-function Test-NameMatch([string]$Name, [string[]]$Patterns) {
-    foreach ($pattern in $Patterns) { if ($Name -like $pattern) { return $true } }
-    return $false
-}
+. (Join-Path $PSScriptRoot 'FilePatterns.ps1')
 
 # Retries because the timestamp server occasionally fails a request; the session stays open meanwhile.
 function Invoke-WithRetry([string]$What, [scriptblock]$Command) {

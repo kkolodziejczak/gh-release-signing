@@ -103,11 +103,15 @@ Push the release tag, then run this in the repository's folder and keep the wind
 gh release-signing approve -Tag vX.Y.Z
 ```
 
-It shows the run's event, ref, commit and actor and asks you to approve. Answering anything but `y` rejects
-the signing deployment, so the run stops without signing. With `-Tag`, it refuses a
-run that is not the push of that tag. About a minute later it beeps and asks for the SimplySign
-phone code, shown as you type it to catch typos. If the runner does not pick the code up within
-30 seconds, it withdraws the code and asks for a fresh one.
+It shows what you would sign and asks you to approve: the repository, version (tag), branch (for a
+tag, whether its commit is on the default branch), commit, who started the run, the commits since
+the previous `vX.Y.Z` tag, and the exact files to sign. It lists the files by reading the
+`artifact`, `files` and `packages` inputs the calling workflow passes to `sign.yml` and downloading
+that artifact to a temporary folder. Answering anything but `y` rejects the signing deployment, so
+the run stops without signing. With `-Tag`, it refuses a run that is not the push of that tag.
+About a minute later it beeps and asks for the SimplySign phone code. Type the digits; the code
+shows in large digits grouped `123 456`, as in the phone app, and Enter sends it. If the runner
+does not pick the code up within 30 seconds, it withdraws the code and asks for a fresh one.
 
 If the code expired or the login failed, run `gh run rerun <run-id> --failed`, then
 `gh release-signing approve -RunId <run-id> -Tag vX.Y.Z`. Pass `-Workflow <file>` when the calling
