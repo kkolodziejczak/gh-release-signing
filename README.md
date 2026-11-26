@@ -103,11 +103,14 @@ Push the release tag, then run this in the repository's folder and keep the wind
 gh release-signing approve -Tag vX.Y.Z
 ```
 
-It shows what you would sign and asks you to approve: the repository, version (tag), branch (for a
+It shows what you would sign and asks you to approve: the repository, version, branch (for a
 tag, whether its commit is on the default branch), commit, who started the run, the commits since
-the previous `vX.Y.Z` tag, and the exact files to sign. It lists the files by reading the
-`artifact`, `files` and `packages` inputs the calling workflow passes to `sign.yml` and downloading
-that artifact to a temporary folder. Answering anything but `y` rejects the signing deployment, so
+the previous `vX.Y.Z` tag, and the exact files to sign with their versions. It lists the files by
+reading the `artifact`, `files` and `packages` inputs the calling workflow (or a reusable workflow
+of the same repository that it calls) passes to `sign.yml`, and downloading that artifact to a
+temporary folder. The version comes from the pushed tag, else a `vX.Y.Z` tag at the run's commit,
+else a version in the run's title (set one with `run-name:` for runs started by hand), else the
+one version all files carry; files whose version differs are shown in red. Answering anything but `y` rejects the signing deployment, so
 the run stops without signing. With `-Tag`, it refuses a run that is not the push of that tag.
 About a minute later it beeps and asks for the SimplySign phone code. Type the digits; the code
 shows in large digits grouped `123 456`, as in the phone app, and Enter sends it. If the runner
