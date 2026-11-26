@@ -41,6 +41,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\FilePatterns.ps1')
 $environmentName = 'code-signing'
+# The only sign.yml an approval should release the signing secrets to.
+$signingWorkflowRepository = 'kkolodziejczak/gh-release-signing'
 # The signing job's waiting step in sign.yml ends with this text. It is
 # matched as text because the step name's leading emoji is easy to garble.
 $waitingStepName = 'Waiting for your SimplySign code'
@@ -128,70 +130,90 @@ function Assert-RunBuildsTag($run) {
 }
 
 # --- The approval screen: what this run would sign. ---
-# Every section reads GitHub on its own and reports its own failure, so a detail that cannot be
-# read never blocks the approval.
-function Write-ReleaseDetails($run) {
+# Everything is gathered first and drawn after, so the version line can use the files' versions.
+# Each part reports its own failure, so a detail that cannot be read never blocks the decision.
+function Get-ReleaseDetails($run) {
     $tags = @()
     $tagsError = ''
     try { $tags = @(Get-RepositoryTags) } catch { $tagsError = $_.Exception.Message }
     $signing = Get-SigningPreview $run
-    $fileVersions = @($signing.Sections | ForEach-Object { $_.Items } | ForEach-Object { $_.Version } | Where-Object { $_ })
+    $fileVersions = @($signing.Sections | ForEach-Object { $_.Items } | ForEach-Object { $_.Version } | Where-Object { $_ } |
+            ForEach-Object { ConvertTo-ReleaseVersion $_ } | Sort-Object -Unique)
     $version = Get-RunVersion $run $tags $fileVersions
+    $tagCommit = ($tags | Where-Object { $_.Name -eq $version.Name } | Select-Object -First 1).Sha
+    return [pscustomobject]@{ Tags = $tags; TagsError = $tagsError; Signing = $signing; FileVersions = $fileVersions; Version = $version; TagCommit = $tagCommit }
+}
+
+function Write-ReleaseDetails($run, $Details) {
+    $version = $Details.Version
     Write-Host ''
     Write-Field 'Repository' $repository
     if ($version.Name) { Write-Field 'Version' $version.Name 'Cyan' "($($version.Source))" }
     else { Write-Field 'Version' 'not named by a tag, the run title or the files' 'Yellow' }
-    $mismatch = @($fileVersions | Where-Object { -not (Test-SameVersion $version.Name $_) } | Sort-Object -Unique)
-    if ($version.Name -and $mismatch.Count -gt 0) {
-        Write-Field '' "WARNING: files to sign carry $($mismatch -join ', '), not $($version.Name)" 'Red'
+    $mismatch = @($Details.FileVersions | Where-Object { -not (Test-SameVersion $version.Name $_) })
+    if ($mismatch.Count -gt 0) {
+        $text = if ($version.Name) { "WARNING: files to sign carry $($mismatch -join ', '), not $($version.Name)" } else { "WARNING: files to sign carry different versions: $($mismatch -join ', ')" }
+        Write-Field '' $text 'Red'
     }
     Invoke-DetailSection 'Branch' { Write-BranchField $run $version }
     $subject = ($run.head_commit.message -split "`n")[0]
     Write-Field 'Commit' $run.head_sha.Substring(0, 7) 'Cyan' "$subject  ($($run.head_commit.author.name))" 'White'
-    Write-Field 'Started by' $run.triggering_actor.login 'White' "($($run.event), $(([datetime]$run.run_started_at).ToLocalTime().ToString('HH:mm')))"
+    if ($Details.TagCommit -and $Details.TagCommit -ne $run.head_sha) {
+        Write-Field '' "NOTE: tag $($version.Name) is at $($Details.TagCommit.Substring(0, 7)), not at this run's commit; the build may check out the tag" 'Yellow'
+    }
+    $started = if ($run.run_started_at) { ([datetime]$run.run_started_at).ToLocalTime().ToString('HH:mm') } else { 'time unknown' }
+    Write-Field 'Started by' $run.triggering_actor.login 'White' "($($run.event), $started)"
     Write-Field 'Run' $runUrl 'Gray'
     Invoke-DetailSection 'Changes' {
-        if ($tagsError) { throw $tagsError }
-        Write-Changes $run $version.Name $tags
+        if ($Details.TagsError) { throw $Details.TagsError }
+        $end = if ($Details.TagCommit) { $Details.TagCommit } else { $run.head_sha }
+        Write-Changes $end $version.Name $Details.Tags
     }
-    Write-SigningPreview $signing
+    Write-SigningPreview $Details.Signing $version.Name
     Write-Host ''
 }
 
 # Every tag of the repository with the commit it points at. The jq program has no double
 # quotes: Windows PowerShell passes them to gh broken.
 function Get-RepositoryTags {
-    $lines = (Invoke-Gh -Arguments @('api', '--paginate', "repos/$repository/tags", '--jq', '.[] | [.name, .commit.sha] | @tsv')) -split "`n"
+    $lines = (Invoke-Gh -Arguments @('api', '--paginate', "repos/$repository/tags?per_page=100", '--jq', '.[] | [.name, .commit.sha] | @tsv')) -split "`n"
     foreach ($line in $lines | Where-Object { $_ }) {
         $name, $sha = $line -split "`t", 2
         [pscustomobject]@{ Name = $name; Sha = $sha }
     }
 }
 
-# The version this run builds and where it was found, strongest source first: a pushed vX.Y.Z
-# tag, a vX.Y.Z tag at the run's commit, a version in the run's title (a workflow's run-name),
-# or the one version all files to sign carry. A run started by hand often names none of the first three.
+# The version this run builds and where it was found, strongest source first: a pushed version
+# tag; a version in the run's title (a workflow's run-name; a push without one is titled with the
+# commit subject, which is ignored); the one version all files to sign carry; a vX.Y.Z tag at the
+# run's commit. Numbers are capped at 9 digits so [version] cannot overflow.
 function Get-RunVersion($run, [object[]]$Tags, [string[]]$FileVersions = @()) {
-    if ($run.event -eq 'push' -and $run.head_branch -match '^v\d+\.\d+\.\d+$') {
+    if ($run.event -eq 'push' -and $run.head_branch -match '^v\d{1,9}\.\d{1,9}\.\d{1,9}(-[0-9A-Za-z.-]+)?$' -and
+        ($Tags | Where-Object { $_.Name -eq $run.head_branch -and $_.Sha -eq $run.head_sha })) {
         return [pscustomobject]@{ Name = $run.head_branch; Source = 'pushed tag'; IsPushedTag = $true }
     }
-    $atCommit = Select-HighestTag @($Tags | Where-Object { $_.Sha -eq $run.head_sha } | ForEach-Object Name) ''
-    if ($atCommit) { return [pscustomobject]@{ Name = $atCommit; Source = 'tag at this commit'; IsPushedTag = $false } }
-    if ($run.display_title -match '(?<![\w.])v?(\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?)(?![\w.])') {
+    $subject = ($run.head_commit.message -split "`n")[0]
+    if ($run.display_title -ne $subject -and $run.display_title -match '(?<![\w.])v?(\d{1,9}\.\d{1,9}\.\d{1,9}(-[0-9A-Za-z.-]+)?)(\+[0-9A-Za-z.-]+)?(?![\w.])') {
         return [pscustomobject]@{ Name = "v$($Matches[1])"; Source = 'run title'; IsPushedTag = $false }
     }
-    $distinct = @($FileVersions | ForEach-Object { $_ -replace '^v', '' } | Sort-Object -Unique)
+    $distinct = @($FileVersions | ForEach-Object { ConvertTo-ReleaseVersion $_ } | Sort-Object -Unique)
     if ($distinct.Count -eq 1) {
         return [pscustomobject]@{ Name = "v$($distinct[0])"; Source = 'version of the files to sign'; IsPushedTag = $false }
     }
+    $atCommit = Select-HighestTag @($Tags | Where-Object { $_.Sha -eq $run.head_sha } | ForEach-Object Name) ''
+    if ($atCommit) { return [pscustomobject]@{ Name = $atCommit; Source = 'tag at this commit'; IsPushedTag = $false } }
     return [pscustomobject]@{ Name = ''; Source = ''; IsPushedTag = $false }
 }
 
-# A file version matches a release version with or without the 'v' and a fourth '.0' part.
+# One spelling per version: no 'v', no '+build' suffix, no fourth '.0' part (1.4.0.0 is 1.4.0).
+function ConvertTo-ReleaseVersion([string]$Version) {
+    $plain = ($Version.Trim() -replace '^v', '') -replace '\+.*$', ''
+    if ($plain -match '^(\d+\.\d+\.\d+)\.0$') { return $Matches[1] }
+    return $plain
+}
+
 function Test-SameVersion([string]$Release, [string]$File) {
-    $r = $Release -replace '^v', ''
-    $f = $File -replace '^v', ''
-    return $f -eq $r -or $f -eq "$r.0"
+    return [bool]$Release -and (ConvertTo-ReleaseVersion $Release) -eq (ConvertTo-ReleaseVersion $File)
 }
 
 function Invoke-DetailSection([string]$Name, [scriptblock]$Section) {
@@ -234,14 +256,17 @@ function Write-BranchField($run, $Version) {
     }
 }
 
-function Write-Changes($run, [string]$VersionName, [object[]]$Tags) {
+function Write-Changes([string]$End, [string]$VersionName, [object[]]$Tags) {
     $previous = Select-HighestTag @($Tags | ForEach-Object Name) $VersionName
     if (-not $previous) {
         Write-Section 'CHANGES - no earlier vX.Y.Z tag, so this is the first release'
         return
     }
-    $comparison = Get-GhJson "repos/$repository/compare/$previous...$($run.head_sha)"
+    $comparison = Get-GhJson "repos/$repository/compare/$previous...$End"
     Write-Section "CHANGES since $previous - $($comparison.total_commits) commit(s)"
+    if ($comparison.status -in @('behind', 'diverged')) {
+        Write-Host "    NOTE: $previous is not an ancestor of this build ($($comparison.status)); these are the commits since their common ancestor." -ForegroundColor Yellow
+    }
     $commits = @($comparison.commits)
     [array]::Reverse($commits)
     foreach ($commit in ($commits | Select-Object -First 10)) {
@@ -250,15 +275,15 @@ function Write-Changes($run, [string]$VersionName, [object[]]$Tags) {
     }
     $more = $comparison.total_commits - [Math]::Min(10, $commits.Count)
     if ($more -gt 0) { Write-Host "    ... and $more more" -ForegroundColor DarkGray }
-    if ($comparison.total_commits -gt $commits.Count) { Write-Host '    (GitHub lists only the oldest 250 commits; see the run page for the newest)' -ForegroundColor DarkGray }
+    if ($comparison.total_commits -gt $commits.Count) { Write-Host "    (GitHub returned $($commits.Count) of them; the full list is on GitHub)" -ForegroundColor DarkGray }
 }
 
 # The highest vX.Y.Z tag below $Below's X.Y.Z (by version, so v1.10.0 follows v1.9.0; a
 # prerelease 1.2.3-preview.5 follows v1.2.2), or the highest of all when $Below is ''. '' when
 # there is none.
 function Select-HighestTag([string[]]$Names, [string]$Below) {
-    $limit = if ($Below -match '(\d+\.\d+\.\d+)') { [version]$Matches[1] } else { $null }
-    $candidates = @($Names | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
+    $limit = if ($Below -match '(\d{1,9}\.\d{1,9}\.\d{1,9})') { [version]$Matches[1] } else { $null }
+    $candidates = @($Names | Where-Object { $_ -match '^v\d{1,9}\.\d{1,9}\.\d{1,9}$' } |
             Where-Object { -not $limit -or [version]$_.Substring(1) -lt $limit } |
             Sort-Object { [version]$_.Substring(1) } -Descending)
     if ($candidates.Count -eq 0) { return '' }
@@ -267,58 +292,93 @@ function Select-HighestTag([string[]]$Names, [string]$Below) {
 
 # Reads which artifact and patterns the calling workflow passes to sign.yml, downloads that
 # artifact and lists exactly the files Sign-ReleaseFiles.ps1 would sign: one section per sign.yml
-# call, or Error when that cannot be read.
+# call, each with its own Error, or one Error when the calls cannot be found.
 function Get-SigningPreview($run) {
     try {
-        $signJobs = @(Find-SignJobs $run.path $run.head_sha 0)
+        $seen = @{}
+        $signJobs = @(Find-SignJobs $run.path $run.head_sha 0 | Where-Object {
+                $key = "$($_.uses)|$($_.artifact)|$($_.files)|$($_.packages)"
+                if ($seen.ContainsKey($key)) { $false } else { $seen[$key] = $true; $true }
+            })
         if ($signJobs.Count -eq 0) { throw "no job in $($run.path), or a local workflow it calls, uses sign.yml" }
-        $artifacts = @((Get-GhJson "repos/$repository/actions/runs/$RunId/artifacts").artifacts)
-        $sections = foreach ($signJob in $signJobs) {
-            $files = $signJob.files
-            $packages = $signJob.packages
-            $artifact = $artifacts | Where-Object { $_.name -eq $signJob.artifact } | Select-Object -First 1
-            # A name set by an expression cannot be read here; the run's only artifact must be it.
-            if (-not $artifact -and $signJob.artifact -match '\$\{\{' -and $artifacts.Count -eq 1) { $artifact = $artifacts[0] }
-            if (-not $artifact) { throw "the run has no artifact named '$($signJob.artifact)'" }
-            $notes = @()
-            if ("$files $packages" -match '\$\{\{') {
-                $notes = @('The patterns are set by a ${{ }} expression, so every file of the artifact is listed:',
-                    "files: $files    packages: $packages")
-                $files = '*'
-                $packages = ''
-            }
-            $folder = Join-Path ([IO.Path]::GetTempPath()) "release-signing-preview-$([guid]::NewGuid().ToString('N'))"
-            try {
-                Invoke-Gh -Arguments @('run', 'download', "$RunId", '--repo', $repository, '--name', $artifact.name, '--dir', $folder) | Out-Null
-                $items = @(Get-SigningList $folder $files $packages)
-            }
-            finally {
-                if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
-            }
-            [pscustomobject]@{ Title = "WILL SIGN - artifact $($artifact.name) ($(Format-Size $artifact.size_in_bytes))"; Notes = $notes; Items = $items }
-        }
+        $artifacts = @((Get-GhJson "repos/$repository/actions/runs/$RunId/artifacts?per_page=100").artifacts | Where-Object { -not $_.expired })
+        $sections = foreach ($signJob in $signJobs) { Get-SigningSection $signJob $artifacts }
         return [pscustomobject]@{ Sections = @($sections); Error = '' }
     }
     catch { return [pscustomobject]@{ Sections = @(); Error = $_.Exception.Message } }
 }
 
-function Write-SigningPreview($signing) {
-    if ($signing.Error) {
+function Get-SigningSection($SignJob, [object[]]$Artifacts) {
+    $section = [pscustomobject]@{ Title = 'WILL SIGN'; Uses = $SignJob.uses; Notes = @(); Items = @(); Error = ''; Unresolved = $false }
+    try {
+        $matching = @($Artifacts | Where-Object { $_.name -eq $SignJob.artifact })
+        # A name set by an expression cannot be read here; the run's only artifact is shown instead.
+        if ($matching.Count -eq 0 -and $SignJob.artifact -match '\$\{\{' -and $Artifacts.Count -eq 1) {
+            $matching = @($Artifacts[0])
+            $section.Unresolved = $true
+            $section.Notes += "The artifact name is an expression ($($SignJob.artifact)); showing the run's only artifact."
+        }
+        if ($matching.Count -eq 0) { throw "the run has no artifact named '$($SignJob.artifact)' (its job may be skipped, or the artifact expired)" }
+        if ($matching.Count -gt 1) { throw "the run has $($matching.Count) artifacts named '$($SignJob.artifact)'" }
+        $artifact = $matching[0]
+        $section.Title = "WILL SIGN - artifact $($artifact.name) ($(Format-Size $artifact.size_in_bytes))"
+        $files = $SignJob.files
+        $packages = $SignJob.packages
+        if ("$files $packages" -match '\$\{\{') {
+            $section.Unresolved = $true
+            $section.Title = "ARTIFACT $($artifact.name) ($(Format-Size $artifact.size_in_bytes)) - what gets signed is set by an expression"
+            $section.Notes += "files: $files    packages: $packages"
+            $section.Notes += 'Every file of the artifact is listed; the signer picks from these.'
+            $files = '*'
+            $packages = ''
+        }
+        if ($artifact.size_in_bytes -gt 1GB) { throw "the artifact is $(Format-Size $artifact.size_in_bytes), too big to download for a preview" }
+        $folder = Join-Path ([IO.Path]::GetTempPath()) "release-signing-preview-$([guid]::NewGuid().ToString('N'))"
+        try {
+            Invoke-Gh -Arguments @('run', 'download', "$RunId", '--repo', $repository, '--name', $artifact.name, '--dir', $folder) | Out-Null
+            $section.Items = @(Get-SigningList $folder $files $packages)
+        }
+        finally {
+            try { if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force } }
+            catch { $section.Notes += "Could not delete the temporary folder $folder" }
+        }
+    }
+    catch { $section.Error = $_.Exception.Message }
+    return $section
+}
+
+# Whether every sign.yml call was read and resolved, so the screen shows exactly what is signed.
+function Test-SigningChecked($Signing) {
+    return -not $Signing.Error -and -not ($Signing.Sections | Where-Object { $_.Error -or $_.Unresolved })
+}
+
+function Write-SigningPreview($Signing, [string]$ReleaseVersion) {
+    if ($Signing.Error) {
         Write-Section 'WILL SIGN'
-        Write-Host "    The files to sign could not be read: $(ConvertTo-SafeText $signing.Error)" -ForegroundColor Red
+        Write-Host "    The files to sign could not be read: $(ConvertTo-SafeText $Signing.Error)" -ForegroundColor Red
         return
     }
-    foreach ($section in $signing.Sections) {
+    foreach ($section in $Signing.Sections) {
         Write-Section $section.Title
+        if (Test-TrustedSigner $section.Uses) { Write-Host "    signer: $(ConvertTo-SafeText $section.Uses)" -ForegroundColor DarkGray }
+        else { Write-Host "    WARNING: signer is $(ConvertTo-SafeText $section.Uses), not $signingWorkflowRepository" -ForegroundColor Red }
         foreach ($note in $section.Notes) { Write-Host "    $(ConvertTo-SafeText $note)" -ForegroundColor Yellow }
-        Write-SigningList $section.Items
+        if ($section.Error) { Write-Host "    The files to sign could not be read: $(ConvertTo-SafeText $section.Error)" -ForegroundColor Red }
+        else { Write-SigningList $section.Items $ReleaseVersion }
     }
+}
+
+# The approval releases the signing secrets to the sign.yml the caller names, so it must be ours.
+function Test-TrustedSigner([string]$Uses) {
+    if ($Uses -like "$signingWorkflowRepository/.github/workflows/sign.yml@*") { return $true }
+    return $Uses -eq './.github/workflows/sign.yml' -and $repository -eq $signingWorkflowRepository
 }
 
 # The sign.yml calls in a workflow at a commit, following the repository's own reusable
 # workflows (uses: ./.github/workflows/x.yml) up to GitHub's nesting limit.
 function Find-SignJobs([string]$Path, [string]$Sha, [int]$Depth) {
-    $content = (Get-GhJson "repos/$repository/contents/$($Path)?ref=$Sha").content
+    $encodedPath = ($Path -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+    $content = (Get-GhJson "repos/$repository/contents/$($encodedPath)?ref=$Sha").content
     $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($content))
     Get-SignInputs $text
     if ($Depth -lt 3) {
@@ -327,43 +387,47 @@ function Find-SignJobs([string]$Path, [string]$Sha, [int]$Depth) {
 }
 
 function Get-LocalWorkflowCalls([string]$WorkflowText) {
-    foreach ($line in $WorkflowText -split '\r?\n') {
-        if ($line -match '^\s*uses:\s*["'']?\./(\.github/workflows/[^"''\s@]+\.ya?ml)["'']?\s*(#.*)?$' -and $Matches[1] -notmatch '/sign\.yml$') { $Matches[1] }
-    }
+    @(foreach ($line in $WorkflowText -split '\r?\n') {
+            if ($line -match '^\s*uses:\s*["'']?\./(\.github/workflows/[^"''\s@]+\.ya?ml)["'']?\s*(#.*)?$' -and $Matches[1] -notmatch '/sign\.yml$') { $Matches[1] }
+        }) | Select-Object -Unique
 }
 
-# The sign.yml inputs (artifact, files, packages) of each job in a workflow that uses sign.yml.
-# Reads the YAML by indentation: plain, quoted and block (| or >) values.
+# The sign.yml inputs (uses, artifact, files, packages) of each job in a workflow that uses
+# sign.yml. Reads the YAML by indentation: plain, quoted and block (| or >) values; comment-only
+# and blank lines do not end a block.
 function Get-SignInputs([string]$WorkflowText) {
     $lines = @($WorkflowText -split '\r?\n')
     $indentOf = { param($line) $line.Length - $line.TrimStart().Length }
+    $isFiller = { param($line) $line.Trim() -eq '' -or $line.TrimStart().StartsWith('#') }
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -notmatch '^(\s*)uses:\s*["'']?[^"''\s]*/sign\.yml(@[^"''\s]*)?["'']?\s*(#.*)?$') { continue }
+        if ($lines[$i] -notmatch '^(\s*)uses:\s*["'']?([^"''\s]*/sign\.yml(@[^"''\s#]*)?)["'']?\s*(#.*)?$') { continue }
         $bodyIndent = $Matches[1].Length
+        $inputs = [ordered]@{ uses = $Matches[2]; artifact = ''; files = '*.exe'; packages = '' }
         $start = $i
-        while ($start -gt 0 -and ($lines[$start - 1].Trim() -eq '' -or (& $indentOf $lines[$start - 1]) -ge $bodyIndent)) { $start-- }
+        while ($start -gt 0 -and ((& $isFiller $lines[$start - 1]) -or (& $indentOf $lines[$start - 1]) -ge $bodyIndent)) { $start-- }
         $end = $i
-        while ($end + 1 -lt $lines.Count -and ($lines[$end + 1].Trim() -eq '' -or (& $indentOf $lines[$end + 1]) -ge $bodyIndent)) { $end++ }
-        $inputs = @{ artifact = ''; files = '*.exe'; packages = '' }
-        $with = @($start..$end | Where-Object { $lines[$_] -match '^\s*with:\s*$' -and (& $indentOf $lines[$_]) -eq $bodyIndent })
+        while ($end + 1 -lt $lines.Count -and ((& $isFiller $lines[$end + 1]) -or (& $indentOf $lines[$end + 1]) -ge $bodyIndent)) { $end++ }
+        $with = @($start..$end | Where-Object { $lines[$_] -match '^\s*with:\s*(#.*)?$' -and (& $indentOf $lines[$_]) -eq $bodyIndent })
         if ($with.Count -gt 0) {
             $j = $with[0] + 1
-            while ($j -le $end -and ($lines[$j].Trim() -eq '' -or (& $indentOf $lines[$j]) -gt $bodyIndent)) {
+            while ($j -le $end -and ((& $isFiller $lines[$j]) -or (& $indentOf $lines[$j]) -gt $bodyIndent)) {
                 $keyIndent = & $indentOf $lines[$j]
-                if ($lines[$j] -match '^\s*([\w-]+):\s*(.*)$') {
+                if (-not (& $isFiller $lines[$j]) -and $lines[$j] -match '^\s*([\w-]+):\s*(.*)$') {
                     $key = $Matches[1]
                     $value = $Matches[2]
-                    if ($value -match '^[|>]') {
+                    if ($value -match '^([|>])') {
+                        $separator = if ($Matches[1] -eq '>') { ' ' } else { "`n" }
                         $block = @()
                         while ($j + 1 -le $end -and ($lines[$j + 1].Trim() -eq '' -or (& $indentOf $lines[$j + 1]) -gt $keyIndent)) {
                             $j++
                             $block += $lines[$j].Trim()
                         }
-                        $value = ($block | Where-Object { $_ }) -join "`n"
+                        $value = ($block | Where-Object { $_ }) -join $separator
                     }
                     elseif ($value -match '^"([^"]*)"' -or $value -match "^'([^']*)'") { $value = $Matches[1] }
+                    elseif ($value -match '^#') { $value = '' }
                     else { $value = ($value -replace '\s+#.*$', '').Trim() }
-                    if ($inputs.ContainsKey($key)) { $inputs[$key] = $value }
+                    if ($inputs.Contains($key) -and $key -ne 'uses') { $inputs[$key] = $value }
                 }
                 $j++
             }
@@ -374,24 +438,27 @@ function Get-SignInputs([string]$WorkflowText) {
 }
 
 # What Sign-ReleaseFiles.ps1 would sign in $Folder: loose files, files inside packages, the
-# packages themselves, and a problem line for each pattern that matches nothing.
+# packages themselves, and a problem line for each reason the signer would stop.
 function Get-SigningList([string]$Folder, [string]$Files, [string]$Packages) {
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $root = (Resolve-Path -LiteralPath $Folder).Path.TrimEnd('\')
     $filePatterns = Split-Patterns $Files
     $packagePatterns = Split-Patterns $Packages
+    $problem = { param($text) [pscustomobject]@{ Text = ''; Size = $null; Version = ''; Note = ''; Problem = $text } }
+    if ($filePatterns.Count -eq 0) { & $problem 'No file name pattern is given; signing will fail' }
     $allFiles = @(Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName)
     $signedNames = @()
     $relative = { param($file) $file.FullName.Substring($root.Length + 1).Replace('\', '/') }
     foreach ($file in $allFiles | Where-Object { Test-NameMatch $_.Name $filePatterns }) {
         $signedNames += $file.Name
-        $version = ([Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName).ProductVersion -replace '\+.*$', '')
-        [pscustomobject]@{ Text = & $relative $file; Size = $file.Length; Version = "$version".Trim(); Note = ''; Problem = '' }
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName).ProductVersion
+        [pscustomobject]@{ Text = & $relative $file; Size = $file.Length; Version = ("$version" -replace '\+.*$', '').Trim(); Note = ''; Problem = '' }
     }
     if ($packagePatterns.Count -gt 0) {
         foreach ($package in $allFiles | Where-Object { Test-NameMatch $_.Name $packagePatterns }) {
             $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
             try {
+                if ($archive.GetEntry('.signature.p7s')) { & $problem "$(& $relative $package) is already signed; signing will fail" }
                 foreach ($entry in $archive.Entries | Where-Object { $_.Name -and (Test-NameMatch $_.Name $filePatterns) }) {
                     $signedNames += $entry.Name
                     [pscustomobject]@{ Text = "$(& $relative $package) > $($entry.FullName.Replace('\', '/'))"; Size = $entry.Length; Version = ''; Note = ''; Problem = '' }
@@ -403,41 +470,44 @@ function Get-SigningList([string]$Folder, [string]$Files, [string]$Packages) {
         }
     }
     foreach ($pattern in $filePatterns) {
-        if (-not ($signedNames | Where-Object { $_ -like $pattern })) {
-            [pscustomobject]@{ Text = ''; Size = $null; Version = ''; Note = ''; Problem = "No file matches '$($pattern -replace '`', '')'; signing will fail" }
-        }
+        if (-not ($signedNames | Where-Object { $_ -like $pattern })) { & $problem "No file matches '$($pattern -replace '`', '')'; signing will fail" }
     }
     foreach ($pattern in $packagePatterns) {
-        if (-not ($allFiles | Where-Object { $_.Name -like $pattern })) {
-            [pscustomobject]@{ Text = ''; Size = $null; Version = ''; Note = ''; Problem = "No package matches '$($pattern -replace '`', '')'; signing will fail" }
-        }
+        if (-not ($allFiles | Where-Object { $_.Name -like $pattern })) { & $problem "No package matches '$($pattern -replace '`', '')'; signing will fail" }
     }
 }
 
-# The <version> in the package's .nuspec, which sits at the package root.
+# The <version> in the <metadata> of the package's .nuspec, which sits at the package root.
 function Get-PackageVersion([IO.Compression.ZipArchive]$Archive) {
     $nuspec = $Archive.Entries | Where-Object { $_.FullName -notmatch '[/\\]' -and $_.Name -like '*.nuspec' } | Select-Object -First 1
     if (-not $nuspec) { return '' }
     $reader = New-Object IO.StreamReader($nuspec.Open())
     try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    if ($text -match '<version>\s*([^<\s]+)\s*</version>') { return $Matches[1] }
+    $text = $text -replace '(?s)<!--.*?-->', ''
+    if ($text -match '(?s)<metadata\b.*?<version>\s*([^<\s]+)\s*</version>') { return $Matches[1] -replace '\+.*$', '' }
     return ''
 }
 
-function Write-SigningList($items) {
-    $shown = 15
-    $visible = @($items | Select-Object -First $shown)
-    $width = [Math]::Min(90,($visible | ForEach-Object { $_.Text.Length } | Measure-Object -Maximum).Maximum + 2)
-    foreach ($item in $visible) {
-        if ($item.Problem) { Write-Host "    $(ConvertTo-SafeText $item.Problem)" -ForegroundColor Red; continue }
+# Problems first, so no reason the signer would stop is ever scrolled past; then every file.
+function Write-SigningList($Items, [string]$ReleaseVersion) {
+    $problems = @($Items | Where-Object { $_.Problem })
+    $files = @($Items | Where-Object { -not $_.Problem })
+    foreach ($item in $problems) { Write-Host "    $(ConvertTo-SafeText $item.Problem)" -ForegroundColor Red }
+    if ($files.Count -eq 0) {
+        Write-Host '    Nothing matches; signing will fail.' -ForegroundColor Red
+        return
+    }
+    $width = [Math]::Min(90, ($files | ForEach-Object { $_.Text.Length } | Measure-Object -Maximum).Maximum + 2)
+    foreach ($item in $files) {
         Write-Host ("    {0,-$width}" -f (ConvertTo-SafeText $item.Text)) -NoNewline
         if ($null -ne $item.Size) { Write-Host ('{0,9}' -f (Format-Size $item.Size)) -ForegroundColor Gray -NoNewline }
         else { Write-Host "  ($($item.Note))" -ForegroundColor DarkGray -NoNewline }
-        if ($item.Version) { Write-Host "   v$(ConvertTo-SafeText ($item.Version -replace '^v', ''))" -ForegroundColor Cyan -NoNewline }
+        if ($item.Version) {
+            $colour = if (-not $ReleaseVersion -or (Test-SameVersion $ReleaseVersion $item.Version)) { 'Cyan' } else { 'Red' }
+            Write-Host "   v$(ConvertTo-SafeText (ConvertTo-ReleaseVersion $item.Version))" -ForegroundColor $colour -NoNewline
+        }
         Write-Host ''
     }
-    if ($items.Count -gt $shown) { Write-Host "    ... and $($items.Count - $shown) more" -ForegroundColor DarkGray }
-    if ($items.Count -eq 0) { Write-Host '    Nothing matches; signing will fail.' -ForegroundColor Red }
 }
 
 function Format-Size([long]$Bytes) {
@@ -451,16 +521,27 @@ function Read-SigningCode {
     Show-Banner -Kind Action -Title 'Step 2 of 2: type the SimplySign code' -Lines @(
         'Type the 6 digits from the SimplySign app; the space is added for you.',
         'Use a code with plenty of time left; it works once, for about 30 seconds.')
-    $codeWidth = 2 + ((Get-BigCodeRows '')[0] | ForEach-Object { $_.Text.Length } | Measure-Object -Sum).Sum
-    if ([Console]::IsInputRedirected -or [Console]::WindowWidth -lt $codeWidth) { return Read-SigningCodeLine }
-    return Read-SigningCodeKeys
+    if (-not (Test-CanDrawCode)) { return Read-SigningCodeLine }
+    try { return Read-SigningCodeKeys }
+    catch [System.IO.IOException], [System.ArgumentOutOfRangeException] {
+        # The window was resized or lost its console while drawing.
+        Write-Host ''
+        Write-Host 'The large code display failed; type the code here instead.' -ForegroundColor Yellow
+        return Read-SigningCodeLine
+    }
+}
+
+# The big code needs a real console, as wide as its widest line and tall enough to draw in.
+function Test-CanDrawCode {
+    try { return -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and [Console]::WindowWidth -ge 70 -and [Console]::BufferHeight -ge 12 }
+    catch { return $false }
 }
 
 # Plain fallback when there is no real console to draw in.
 function Read-SigningCodeLine {
     while ($true) {
         $code = (Read-Host 'Code') -replace '\s', ''
-        if ($code -match '^\d{6}$') { return $code }
+        if ($code -match '^[0-9]{6}$') { return $code }
         Write-Host 'That is not a 6-digit code. Try again with a fresh one.' -ForegroundColor Yellow
     }
 }
@@ -474,7 +555,7 @@ function Read-SigningCodeKeys {
     while ($true) {
         Show-CodeEntry $digits $top
         $key = [Console]::ReadKey($true)
-        if ($key.KeyChar -match '^\d$' -and $digits.Length -lt 6) { $digits += $key.KeyChar }
+        if ($key.KeyChar -match '^[0-9]$' -and $digits.Length -lt 6) { $digits += $key.KeyChar }
         elseif ($key.Key -eq 'Backspace' -and $digits.Length -gt 0) { $digits = $digits.Substring(0, $digits.Length - 1) }
         elseif ($key.Key -eq 'Escape') { $digits = '' }
         elseif ($key.Key -eq 'Enter' -and $digits.Length -eq 6) { break }
@@ -498,7 +579,7 @@ function Show-CodeEntry([string]$Digits, [int]$Top) {
     $hint = if ($Digits.Length -eq 6) { 'Enter sends  |  Backspace fixes  |  Esc clears' } else { 'Backspace fixes  |  Esc clears' }
     Write-Host '  Code: ' -ForegroundColor DarkGray -NoNewline
     Write-Host (Format-SigningCode $Digits) -ForegroundColor Yellow -NoNewline
-    Write-Host "    $hint".PadRight(60) -ForegroundColor DarkGray -NoNewline
+    Write-Host "    $hint".PadRight(50) -ForegroundColor DarkGray -NoNewline
 }
 
 function Format-SigningCode([string]$Digits) {
@@ -595,8 +676,10 @@ while ((Get-Date) -lt $deadline) {
         $pending = @(@($deployments) | Where-Object { $_.environment.name -eq $environmentName })
         if ($pending.Count -gt 0) {
             Write-Activity 'Signing waits for your approval; reading what this release contains...'
-            Show-Banner -Kind Action -Title 'Step 1 of 2: approve signing' -Body { Write-ReleaseDetails $run }
-            $answer = Read-Host 'Approve signing this build? [y/N]'
+            $details = Get-ReleaseDetails $run
+            Show-Banner -Kind Action -Title 'Step 1 of 2: approve signing' -Body { Write-ReleaseDetails $run $details }
+            $question = if (Test-SigningChecked $details.Signing) { 'Approve signing this build? [y/N]' } else { 'The files to sign could not all be checked (see above). Approve anyway? [y/N]' }
+            $answer = Read-Host $question
             if ($answer -notmatch '^(y|yes)$') {
                 # No means stop: reject the deployment so the run ends and frees the signing queue.
                 $body = @{ environment_ids = @($pending[0].environment.id); state = 'rejected'; comment = 'Rejected with gh release-signing' } | ConvertTo-Json -Compress
