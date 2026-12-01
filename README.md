@@ -104,7 +104,8 @@ gh release-signing approve -Tag vX.Y.Z
 ```
 
 Release tags are `vX.Y.Z`, or `vX.Y.Z.W` for a project whose version copies another's and adds
-its own fourth number (`v0.15.8.1` follows `v0.15.8`).
+its own fourth number (`v0.15.8.1` follows `v0.15.8`), each optionally with a prerelease label
+(`v0.15.8-alpha.1`).
 
 It shows what you would sign and asks you to approve: the repository, version, branch (for a
 tag, whether its commit is on the default branch), commit, who started the run, the commits since

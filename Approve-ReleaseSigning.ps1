@@ -42,8 +42,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\FilePatterns.ps1')
 # A release version: X.Y.Z or X.Y.Z.W, each number capped at 9 digits so [version] cannot overflow.
 $releaseVersionPattern = '\d{1,9}\.\d{1,9}\.\d{1,9}(?:\.\d{1,9})?'
-if ($Tag -and $Tag -notmatch "^v$releaseVersionPattern`$") {
-    throw "-Tag must be vX.Y.Z or vX.Y.Z.W (for example v0.4.0 or v0.4.0.1); got '$Tag'."
+# A prerelease adds a label, as in the pushed tags Get-RunVersion accepts: v0.4.0-alpha.1.
+$releaseLabelPattern = '(-[0-9A-Za-z.-]+)?'
+if ($Tag -and $Tag -notmatch "^v$releaseVersionPattern$releaseLabelPattern`$") {
+    throw "-Tag must be vX.Y.Z or vX.Y.Z.W, optionally with a label (for example v0.4.0, v0.4.0.1 or v0.4.0-alpha.1); got '$Tag'."
 }
 $environmentName = 'code-signing'
 # The only sign.yml an approval should release the signing secrets to.
@@ -193,12 +195,12 @@ function Get-RepositoryTags {
 # commit subject, which is ignored); the one version all files to sign carry; a version tag at the
 # run's commit.
 function Get-RunVersion($run, [object[]]$Tags, [string[]]$FileVersions = @()) {
-    if ($run.event -eq 'push' -and $run.head_branch -match "^v$releaseVersionPattern(-[0-9A-Za-z.-]+)?`$" -and
+    if ($run.event -eq 'push' -and $run.head_branch -match "^v$releaseVersionPattern$releaseLabelPattern`$" -and
         ($Tags | Where-Object { $_.Name -eq $run.head_branch -and $_.Sha -eq $run.head_sha })) {
         return [pscustomobject]@{ Name = $run.head_branch; Source = 'pushed tag'; IsPushedTag = $true }
     }
     $subject = ($run.head_commit.message -split "`n")[0]
-    if ($run.display_title -ne $subject -and $run.display_title -match "(?<![\w.])v?($releaseVersionPattern(-[0-9A-Za-z.-]+)?)(\+[0-9A-Za-z.-]+)?(?![\w.])") {
+    if ($run.display_title -ne $subject -and $run.display_title -match "(?<![\w.])v?($releaseVersionPattern$releaseLabelPattern)(\+[0-9A-Za-z.-]+)?(?![\w.])") {
         return [pscustomobject]@{ Name = "v$($Matches[1])"; Source = 'run title'; IsPushedTag = $false }
     }
     $distinct = @($FileVersions | ForEach-Object { ConvertTo-ReleaseVersion $_ } | Sort-Object -Unique)
