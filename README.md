@@ -103,12 +103,15 @@ Push the release tag, then run this in the repository's folder and keep the wind
 gh release-signing approve -Tag vX.Y.Z
 ```
 
+Release tags are `vX.Y.Z`, or `vX.Y.Z.W` for a project whose version copies another's and adds
+its own fourth number (`v0.15.8.1` follows `v0.15.8`).
+
 It shows what you would sign and asks you to approve: the repository, version, branch (for a
 tag, whether its commit is on the default branch), commit, who started the run, the commits since
-the previous `vX.Y.Z` tag, and the exact files to sign with their versions. It lists the files by
+the previous release tag, and the exact files to sign with their versions. It lists the files by
 reading the `artifact`, `files` and `packages` inputs the calling workflow (or a reusable workflow
 of the same repository that it calls) passes to `sign.yml`, and downloading that artifact to a
-temporary folder. The version comes from the pushed tag, else a `vX.Y.Z` tag at the run's commit,
+temporary folder. The version comes from the pushed tag, else a release tag at the run's commit,
 else a version in the run's title (set one with `run-name:` for runs started by hand), else the
 one version all files carry; files whose version differs are shown in red. Answering anything but `y` rejects the signing deployment, so
 the run stops without signing. With `-Tag`, it refuses a run that is not the push of that tag.

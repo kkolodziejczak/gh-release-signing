@@ -26,7 +26,7 @@ gh release-signing approve -Workflow self-test.yml
 #>
 [CmdletBinding()]
 param(
-    [ValidatePattern('^v\d+\.\d+\.\d+$')]
+    # vX.Y.Z, or vX.Y.Z.W for projects whose fourth number is their own revision.
     [string]$Tag = "",
 
     [long]$RunId = 0,
@@ -40,6 +40,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\FilePatterns.ps1')
+# A release version: X.Y.Z or X.Y.Z.W, each number capped at 9 digits so [version] cannot overflow.
+$releaseVersionPattern = '\d{1,9}\.\d{1,9}\.\d{1,9}(?:\.\d{1,9})?'
+if ($Tag -and $Tag -notmatch "^v$releaseVersionPattern`$") {
+    throw "-Tag must be vX.Y.Z or vX.Y.Z.W (for example v0.4.0 or v0.4.0.1); got '$Tag'."
+}
 $environmentName = 'code-signing'
 # The only sign.yml an approval should release the signing secrets to.
 $signingWorkflowRepository = 'kkolodziejczak/gh-release-signing'
@@ -185,15 +190,15 @@ function Get-RepositoryTags {
 
 # The version this run builds and where it was found, strongest source first: a pushed version
 # tag; a version in the run's title (a workflow's run-name; a push without one is titled with the
-# commit subject, which is ignored); the one version all files to sign carry; a vX.Y.Z tag at the
-# run's commit. Numbers are capped at 9 digits so [version] cannot overflow.
+# commit subject, which is ignored); the one version all files to sign carry; a version tag at the
+# run's commit.
 function Get-RunVersion($run, [object[]]$Tags, [string[]]$FileVersions = @()) {
-    if ($run.event -eq 'push' -and $run.head_branch -match '^v\d{1,9}\.\d{1,9}\.\d{1,9}(-[0-9A-Za-z.-]+)?$' -and
+    if ($run.event -eq 'push' -and $run.head_branch -match "^v$releaseVersionPattern(-[0-9A-Za-z.-]+)?`$" -and
         ($Tags | Where-Object { $_.Name -eq $run.head_branch -and $_.Sha -eq $run.head_sha })) {
         return [pscustomobject]@{ Name = $run.head_branch; Source = 'pushed tag'; IsPushedTag = $true }
     }
     $subject = ($run.head_commit.message -split "`n")[0]
-    if ($run.display_title -ne $subject -and $run.display_title -match '(?<![\w.])v?(\d{1,9}\.\d{1,9}\.\d{1,9}(-[0-9A-Za-z.-]+)?)(\+[0-9A-Za-z.-]+)?(?![\w.])') {
+    if ($run.display_title -ne $subject -and $run.display_title -match "(?<![\w.])v?($releaseVersionPattern(-[0-9A-Za-z.-]+)?)(\+[0-9A-Za-z.-]+)?(?![\w.])") {
         return [pscustomobject]@{ Name = "v$($Matches[1])"; Source = 'run title'; IsPushedTag = $false }
     }
     $distinct = @($FileVersions | ForEach-Object { ConvertTo-ReleaseVersion $_ } | Sort-Object -Unique)
@@ -259,7 +264,7 @@ function Write-BranchField($run, $Version) {
 function Write-Changes([string]$End, [string]$VersionName, [object[]]$Tags) {
     $previous = Select-HighestTag @($Tags | ForEach-Object Name) $VersionName
     if (-not $previous) {
-        Write-Section 'CHANGES - no earlier vX.Y.Z tag, so this is the first release'
+        Write-Section 'CHANGES - no earlier version tag, so this is the first release'
         return
     }
     $comparison = Get-GhJson "repos/$repository/compare/$previous...$End"
@@ -278,12 +283,12 @@ function Write-Changes([string]$End, [string]$VersionName, [object[]]$Tags) {
     if ($comparison.total_commits -gt $commits.Count) { Write-Host "    (GitHub returned $($commits.Count) of them; the full list is on GitHub)" -ForegroundColor DarkGray }
 }
 
-# The highest vX.Y.Z tag below $Below's X.Y.Z (by version, so v1.10.0 follows v1.9.0; a
-# prerelease 1.2.3-preview.5 follows v1.2.2), or the highest of all when $Below is ''. '' when
-# there is none.
+# The highest vX.Y.Z or vX.Y.Z.W tag below $Below's version (by version, so v1.10.0 follows v1.9.0,
+# v1.2.3.1 follows v1.2.3, and a prerelease 1.2.3-preview.5 follows v1.2.2), or the highest of all
+# when $Below is ''. '' when there is none.
 function Select-HighestTag([string[]]$Names, [string]$Below) {
-    $limit = if ($Below -match '(\d{1,9}\.\d{1,9}\.\d{1,9})') { [version]$Matches[1] } else { $null }
-    $candidates = @($Names | Where-Object { $_ -match '^v\d{1,9}\.\d{1,9}\.\d{1,9}$' } |
+    $limit = if ($Below -match "($releaseVersionPattern)") { [version]$Matches[1] } else { $null }
+    $candidates = @($Names | Where-Object { $_ -match "^v$releaseVersionPattern`$" } |
             Where-Object { -not $limit -or [version]$_.Substring(1) -lt $limit } |
             Sort-Object { [version]$_.Substring(1) } -Descending)
     if ($candidates.Count -eq 0) { return '' }
