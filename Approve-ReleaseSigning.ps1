@@ -139,7 +139,9 @@ function Assert-RunBuildsTag($run) {
 # --- The approval screen: what this run would sign. ---
 # Everything is gathered first and drawn after, so the version line can use the files' versions.
 # Each part reports its own failure, so a detail that cannot be read never blocks the decision.
+# Each step writes a progress line first: downloading the artifact can take minutes.
 function Get-ReleaseDetails($run) {
+    Write-Activity "Reading the repository's tags..."
     $tags = @()
     $tagsError = ''
     try { $tags = @(Get-RepositoryTags) } catch { $tagsError = $_.Exception.Message }
@@ -302,12 +304,14 @@ function Select-HighestTag([string[]]$Names, [string]$Below) {
 # call, each with its own Error, or one Error when the calls cannot be found.
 function Get-SigningPreview($run) {
     try {
+        Write-Activity "Reading $($run.path) for what it passes to sign.yml..."
         $seen = @{}
         $signJobs = @(Find-SignJobs $run.path $run.head_sha 0 | Where-Object {
                 $key = "$($_.uses)|$($_.artifact)|$($_.files)|$($_.packages)"
                 if ($seen.ContainsKey($key)) { $false } else { $seen[$key] = $true; $true }
             })
         if ($signJobs.Count -eq 0) { throw "no job in $($run.path), or a local workflow it calls, uses sign.yml" }
+        Write-Activity "Listing the run's artifacts..."
         $artifacts = @((Get-GhJson "repos/$repository/actions/runs/$RunId/artifacts?per_page=100").artifacts | Where-Object { -not $_.expired })
         $sections = foreach ($signJob in $signJobs) { Get-SigningSection $signJob $artifacts }
         return [pscustomobject]@{ Sections = @($sections); Error = '' }
@@ -342,8 +346,8 @@ function Get-SigningSection($SignJob, [object[]]$Artifacts) {
         if ($artifact.size_in_bytes -gt 1GB) { throw "the artifact is $(Format-Size $artifact.size_in_bytes), too big to download for a preview" }
         $folder = Join-Path ([IO.Path]::GetTempPath()) "release-signing-preview-$([guid]::NewGuid().ToString('N'))"
         try {
-            Invoke-Gh -Arguments @('run', 'download', "$RunId", '--repo', $repository, '--name', $artifact.name, '--dir', $folder) | Out-Null
-            $section.Items = @(Get-SigningList $folder $files $packages)
+            Save-RunArtifact $artifact $folder
+            $section.Items = @(Get-SigningList (Join-Path $folder 'files') $files $packages)
         }
         finally {
             try { if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force } }
@@ -352,6 +356,56 @@ function Get-SigningSection($SignJob, [object[]]$Artifacts) {
     }
     catch { $section.Error = $_.Exception.Message }
     return $section
+}
+
+# Downloads an artifact of the run into $Folder\files and reports how far it got, so a large
+# artifact reads as progress, not a hang. gh writes the zip to its temp folder and unpacks it
+# only when complete, so its temp folder is pointed at $Folder\zip, where the size can be read.
+function Save-RunArtifact($Artifact, [string]$Folder) {
+    $total = Format-Size $Artifact.size_in_bytes
+    Write-Activity "Downloading artifact $(ConvertTo-SafeText $Artifact.name) ($total) to list the files to sign..."
+    $zipFolder = Join-Path $Folder 'zip'
+    New-Item -ItemType Directory -Path $zipFolder | Out-Null
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = (Get-Command gh -CommandType Application | Select-Object -First 1).Source
+    # Artifact names cannot contain double quotes, so quoting them is enough.
+    $start.Arguments = "run download $RunId --repo $repository --name `"$($Artifact.name)`" --dir `"$(Join-Path $Folder 'files')`""
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $start.EnvironmentVariables['TMP'] = $zipFolder
+    $start.EnvironmentVariables['TEMP'] = $zipFolder
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        # Read both streams while waiting, so a full pipe cannot stall gh.
+        $null = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $reported = $false
+        while (-not $process.WaitForExit(3000)) {
+            # Ask each file for its length: a directory listing shows a file being written with a stale size.
+            $bytes = 0L
+            foreach ($zip in [IO.Directory]::GetFiles($zipFolder)) { $bytes += ([IO.FileInfo]$zip).Length }
+            $percent = [int][Math]::Min(100, 100 * $bytes / [Math]::Max(1, $Artifact.size_in_bytes))
+            # One line, rewritten in place, so a slow download does not fill the window.
+            $line = "$(Get-Date -Format 'HH:mm:ss')    $(Format-Size $bytes) of $total ($percent%) after $(Format-Duration $clock.Elapsed)"
+            Write-Host "`r$($line.PadRight(70))" -ForegroundColor DarkGray -NoNewline
+            $reported = $true
+        }
+        if ($reported) { Write-Host '' }
+        $process.WaitForExit()
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill() }
+    }
+    if ($process.ExitCode -ne 0) { throw "gh run download failed: $($stderr.Result.Trim())" }
+    Write-Activity "Downloaded $(ConvertTo-SafeText $Artifact.name) in $(Format-Duration $clock.Elapsed); listing the files to sign..."
+}
+
+function Format-Duration([TimeSpan]$Elapsed) {
+    if ($Elapsed.TotalMinutes -ge 1) { return '{0} min {1} s' -f [int][Math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds }
+    return "$([int][Math]::Round($Elapsed.TotalSeconds)) s"
 }
 
 # Whether every sign.yml call was read and resolved, so the screen shows exactly what is signed.
@@ -683,7 +737,10 @@ while ((Get-Date) -lt $deadline) {
         $pending = @(@($deployments) | Where-Object { $_.environment.name -eq $environmentName })
         if ($pending.Count -gt 0) {
             Write-Activity 'Signing waits for your approval; reading what this release contains...'
+            Set-Title 'reading the release (nothing to do)'
+            $clock = [Diagnostics.Stopwatch]::StartNew()
             $details = Get-ReleaseDetails $run
+            Write-Activity "Read the release in $(Format-Duration $clock.Elapsed); showing it for your approval."
             Show-Banner -Kind Action -Title 'Step 1 of 2: approve signing' -Body { Write-ReleaseDetails $run $details }
             $question = if (Test-SigningChecked $details.Signing) { 'Approve signing this build? [y/N]' } else { 'The files to sign could not all be checked (see above). Approve anyway? [y/N]' }
             $answer = Read-Host $question

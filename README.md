@@ -112,8 +112,9 @@ tag, whether its commit is on the default branch), commit, who started the run, 
 the previous release tag, and the exact files to sign with their versions. It lists the files by
 reading the `artifact`, `files` and `packages` inputs the calling workflow (or a reusable workflow
 of the same repository that it calls) passes to `sign.yml`, and downloading that artifact to a
-temporary folder. The version comes from the pushed tag, else a release tag at the run's commit,
-else a version in the run's title (set one with `run-name:` for runs started by hand), else the
+temporary folder. Downloading a large artifact can take a few minutes; meanwhile grey lines say
+which step is running and how much of the artifact has arrived. The version comes from the pushed
+tag, else a release tag at the run's commit, else a version in the run's title (set one with `run-name:` for runs started by hand), else the
 one version all files carry; files whose version differs are shown in red. Answering anything but `y` rejects the signing deployment, so
 the run stops without signing. With `-Tag`, it refuses a run that is not the push of that tag.
 About a minute later it beeps and asks for the SimplySign phone code. Type the digits; the code
